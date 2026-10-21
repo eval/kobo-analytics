@@ -109,6 +109,8 @@ When installed, the workflow is simply:
 2. Reading sessions sync automatically
 3. You get a notification when done
 
+Every sync (manual or automatic) first checks that the `PreserveAnalyticsEvents` trigger is present on the Kobo and reinstalls it when a reset or firmware update removed it.
+
 ## Unknown Books & Instapaper Articles
 
 Reading sessions for books not found in Grimmory (404) are handled with a fallback mechanism. This includes Instapaper articles synced to your Kobo, which generate reading events but aren't in your Grimmory library.

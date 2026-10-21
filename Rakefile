@@ -22,6 +22,26 @@ def require_kobo!
   end
 end
 
+def ensure_preserve_trigger!(db)
+  existing = db.get_first_value(
+    "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
+  )
+
+  if existing
+    puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
+  else
+    puts "Installing trigger to preserve AnalyticsEvents..."
+    db.execute <<~SQL
+      CREATE TRIGGER PreserveAnalyticsEvents
+      BEFORE DELETE ON AnalyticsEvents
+      BEGIN
+          SELECT RAISE(IGNORE);
+      END;
+    SQL
+    puts "✓ Trigger installed successfully"
+  end
+end
+
 def state_db
   FileUtils.mkdir_p(STATE_DIR)
 
@@ -206,27 +226,7 @@ namespace :kobo do
     require_kobo!
 
     db = SQLite3::Database.new(KOBO_DB)
-
-    existing = db.get_first_value(
-      "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
-    )
-
-    if existing
-      puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
-    else
-      puts "Installing trigger to preserve AnalyticsEvents..."
-
-      db.execute <<~SQL
-        CREATE TRIGGER PreserveAnalyticsEvents
-        BEFORE DELETE ON AnalyticsEvents
-        BEGIN
-            SELECT RAISE(IGNORE);
-        END;
-      SQL
-
-      puts "✓ Trigger installed successfully"
-    end
-
+    ensure_preserve_trigger!(db)
     db.close
   end
 
@@ -427,6 +427,9 @@ namespace :sync do
 
     kobo_db = SQLite3::Database.new(KOBO_DB)
     kobo_db.results_as_hash = true
+
+    # Reinstall the preserve trigger if a reset or firmware update removed it
+    ensure_preserve_trigger!(kobo_db)
 
     # Get JWT token
     puts "Authenticating with Grimmory..."
@@ -694,24 +697,7 @@ namespace :kobo do
     db = SQLite3::Database.new(KOBO_DB)
 
     # 1. Install preservation trigger
-    existing = db.get_first_value(
-      "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
-    )
-
-    if existing
-      puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
-    else
-      puts "Installing trigger to preserve AnalyticsEvents..."
-      db.execute <<~SQL
-        CREATE TRIGGER PreserveAnalyticsEvents
-        BEFORE DELETE ON AnalyticsEvents
-        BEGIN
-            SELECT RAISE(IGNORE);
-        END;
-      SQL
-      puts "✓ Trigger installed successfully"
-    end
-
+    ensure_preserve_trigger!(db)
     db.close
 
     # 2. Check if analytics will be gathered
