@@ -57,6 +57,12 @@ notify() {
   fi
 }
 
+# Heal missing gems (e.g. after a Ruby version bump wipes native extensions)
+if ! $BUNDLE_CMD check >> "$LOG_FILE" 2>&1; then
+  echo "$(date): Gems missing, running bundle install..." >> "$LOG_FILE"
+  $BUNDLE_CMD install >> "$LOG_FILE" 2>&1
+fi
+
 # Pass KOBO_VOLUME to rake so resolve_kobo_volume picks up the right path
 if KOBO_VOLUME="${KOBO_DB%/.kobo/KoboReader.sqlite}" $BUNDLE_CMD exec rake sync:run >> "$LOG_FILE" 2>&1; then
   notify "Reading sessions synced to BookLore"

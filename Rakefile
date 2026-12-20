@@ -84,6 +84,26 @@ def require_kobo!
   end
 end
 
+def ensure_preserve_trigger!(db)
+  existing = db.get_first_value(
+    "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
+  )
+
+  if existing
+    puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
+  else
+    puts "Installing trigger to preserve AnalyticsEvents..."
+    db.execute <<~SQL
+      CREATE TRIGGER PreserveAnalyticsEvents
+      BEFORE DELETE ON AnalyticsEvents
+      BEGIN
+          SELECT RAISE(IGNORE);
+      END;
+    SQL
+    puts "✓ Trigger installed successfully"
+  end
+end
+
 def state_db
   FileUtils.mkdir_p(STATE_DIR)
 
@@ -96,6 +116,15 @@ def state_db
       synced_at TEXT
     )
   SQL
+  # Add fallback column if missing (migration)
+  columns = db.execute("PRAGMA table_info(synced_sessions)").map { |c| c[1] }
+  unless columns.include?("fallback")
+    db.execute("ALTER TABLE synced_sessions ADD COLUMN fallback INTEGER DEFAULT 0")
+  end
+  # Dedup is keyed on leave_event_id (open_event_id is NULL for orphan
+  # LeaveContent sessions; SQLite permits multiple NULLs in a TEXT PRIMARY KEY).
+  db.execute("CREATE INDEX IF NOT EXISTS idx_synced_leave_event ON synced_sessions(leave_event_id)")
+
   db.execute <<~SQL
     CREATE TABLE IF NOT EXISTS config (
       key TEXT PRIMARY KEY,
@@ -132,6 +161,105 @@ def parse_kobo_sync_url(url)
   end
 end
 
+# Extract new (not-yet-synced, >= min_seconds) reading sessions from the Kobo.
+#
+# A reading session is driven by the LeaveContent event: it alone carries the
+# substance (SecondsRead, PagesTurned, end progress/location). The matching
+# OpenContent's Metrics are empty `{}` — it only adds start-side detail. So we
+# emit a session for every LeaveContent and treat a preceding OpenContent as
+# optional enrichment. When there is no OpenContent (e.g. the reader resumed
+# from standby without a fresh open event), we derive the start from the leave
+# event itself instead of silently dropping a real session.
+#
+# Dedup key is leave_event_id (the canonical end-of-session record, always
+# present). Rows synced under the old scheme also stored leave_event_id, so
+# this stays backward-compatible.
+def extract_new_sessions(kobo_db, sdb, min_seconds)
+  events = kobo_db.execute(<<~SQL)
+    SELECT Id, Type, Timestamp, Attributes, Metrics
+    FROM AnalyticsEvents
+    WHERE Type IN ('OpenContent', 'LeaveContent')
+    ORDER BY Timestamp ASC
+  SQL
+
+  sessions = []
+  open_events = {}
+
+  events.each do |event|
+    attrs = JSON.parse(event["Attributes"]) rescue {}
+    metrics = JSON.parse(event["Metrics"]) rescue {}
+    volumeid = attrs["volumeid"]
+    next unless volumeid
+
+    if event["Type"] == "OpenContent"
+      # Remember the most recent open for this book; only used to enrich the
+      # matching LeaveContent below.
+      open_events[volumeid] = event
+      next
+    end
+
+    # LeaveContent: the authoritative session record.
+    leave_event_id = event["Id"]
+
+    already_synced = sdb.get_first_value(
+      "SELECT 1 FROM synced_sessions WHERE leave_event_id = ?",
+      leave_event_id
+    )
+    next if already_synced
+
+    duration_seconds = metrics["SecondsRead"] || 0
+    end_time = event["Timestamp"]
+    end_progress = attrs["progress"].to_f
+    end_location = "#{attrs['StartFile']}##{attrs['StartSpan']}"
+
+    open_event = open_events.delete(volumeid)
+    if open_event
+      open_attrs = JSON.parse(open_event["Attributes"]) rescue {}
+      open_event_id = open_event["Id"]
+      start_time = open_event["Timestamp"]
+      start_progress = open_attrs["progress"].to_f
+      start_location = "#{open_attrs['StartFile']}##{open_attrs['StartSpan']}"
+    else
+      # Orphan LeaveContent: derive start from the leave event. SecondsRead is
+      # active reading time; with Kobo's small IdleTime this closely tracks the
+      # real start and is accurate enough for day attribution / streaks.
+      # Start-side progress/location are unknown, so mirror the end values with
+      # a zero delta — conservative: never falsely advances or completes a book.
+      open_event_id = nil
+      start_time = (Time.parse(end_time).utc - duration_seconds).strftime("%Y-%m-%dT%H:%M:%SZ")
+      start_progress = end_progress
+      start_location = end_location
+    end
+
+    title = kobo_db.get_first_value(
+      "SELECT Title FROM content WHERE ContentID = ? AND ContentType = 6",
+      volumeid
+    )
+
+    sessions << {
+      open_event_id: open_event_id,
+      leave_event_id: leave_event_id,
+      volume_id: volumeid,
+      book_id: volumeid.to_i,
+      book_title: title || "Unknown",
+      start_time: start_time,
+      end_time: end_time,
+      duration_seconds: duration_seconds,
+      start_progress: start_progress,
+      end_progress: end_progress,
+      progress_delta: end_progress - start_progress,
+      start_location: start_location,
+      end_location: end_location,
+      pages_turned: metrics["PagesTurned"] || 0,
+      orphan: open_event.nil?
+    }
+  end
+
+  skipped = sessions.count { |s| s[:duration_seconds] < min_seconds }
+  sessions.reject! { |s| s[:duration_seconds] < min_seconds }
+  [sessions, skipped]
+end
+
 namespace :kobo do
   desc "Check if Kobo is mounted"
   task :check do
@@ -161,27 +289,7 @@ namespace :kobo do
     require_kobo!
 
     db = SQLite3::Database.new(kobo_db)
-
-    existing = db.get_first_value(
-      "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
-    )
-
-    if existing
-      puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
-    else
-      puts "Installing trigger to preserve AnalyticsEvents..."
-
-      db.execute <<~SQL
-        CREATE TRIGGER PreserveAnalyticsEvents
-        BEFORE DELETE ON AnalyticsEvents
-        BEGIN
-            SELECT RAISE(IGNORE);
-        END;
-      SQL
-
-      puts "✓ Trigger installed successfully"
-    end
-
+    ensure_preserve_trigger!(db)
     db.close
   end
 
@@ -320,46 +428,59 @@ def ensure_kobo_volume_configured_on_linux
   Rake::Task["kobo:config_volume"].invoke
 end
 
-namespace :booklore do
-  desc "Configure BookLore API connection"
+namespace :grimmory do
+  desc "Configure Grimmory API connection"
   task :configure do
     ensure_kobo_volume_configured_on_linux
 
     sdb = state_db
 
-    # Try to read URL from Kobo config
+    current_url = get_config(sdb, "booklore_url")
+    current_username = get_config(sdb, "username")
+    current_password = get_config(sdb, "password")
+
+    # Try to detect URL from Kobo config if no current value
+    detected_url = nil
     if kobo_mounted?
       kobo_url = read_kobo_sync_url
       parsed = parse_kobo_sync_url(kobo_url)
-      if parsed
-        puts "Detected BookLore URL from Kobo: #{parsed[:base_url]}"
-        print "Use this URL? [Y/n]: "
-        answer = $stdin.gets.chomp.downcase
-        if answer.empty? || answer == "y"
-          set_config(sdb, "booklore_url", parsed[:base_url])
-        else
-          print "BookLore URL (e.g., https://booklore.example.com): "
-          set_config(sdb, "booklore_url", $stdin.gets.chomp)
-        end
-      else
-        print "BookLore URL (e.g., https://booklore.example.com): "
-        set_config(sdb, "booklore_url", $stdin.gets.chomp)
-      end
+      detected_url = parsed[:base_url] if parsed
+    end
+
+    default_url = current_url || detected_url
+    if default_url
+      print "Grimmory URL [#{default_url}]: "
+      url_input = $stdin.gets.chomp
+      set_config(sdb, "booklore_url", url_input.empty? ? default_url : url_input)
     else
-      print "BookLore URL (e.g., https://booklore.example.com): "
+      print "Grimmory URL (e.g., https://grimmory.example.com): "
       set_config(sdb, "booklore_url", $stdin.gets.chomp)
     end
 
-    print "Username: "
-    username = $stdin.gets.chomp
-    set_config(sdb, "username", username)
+    print "Username#{current_username ? " [#{current_username}]" : ""}: "
+    username_input = $stdin.gets.chomp
+    set_config(sdb, "username", username_input.empty? && current_username ? current_username : username_input)
 
-    print "Password: "
+    print "Password#{current_password ? " [unchanged]" : ""}: "
     system("stty -echo")
-    password = $stdin.gets.chomp
+    password_input = $stdin.gets.chomp
     system("stty echo")
     puts
-    set_config(sdb, "password", password)
+    set_config(sdb, "password", password_input.empty? && current_password ? current_password : password_input)
+
+    current_min = get_config(sdb, "min_session_seconds") || "60"
+    print "Minimum session duration in seconds [#{current_min}]: "
+    min_input = $stdin.gets.chomp
+    set_config(sdb, "min_session_seconds", min_input.empty? ? current_min : min_input)
+
+    current_default_book = get_config(sdb, "default_book_id")
+    print "Default book ID for unknown books#{current_default_book ? " [#{current_default_book}]" : " (leave blank to skip)"}: "
+    book_input = $stdin.gets.chomp
+    if book_input.empty?
+      set_config(sdb, "default_book_id", current_default_book) if current_default_book
+    else
+      set_config(sdb, "default_book_id", book_input)
+    end
 
     puts "✓ Configuration saved to #{STATE_DB}"
     sdb.close
@@ -372,9 +493,14 @@ namespace :booklore do
     username = get_config(sdb, "username")
     password = get_config(sdb, "password")
 
-    puts "BookLore URL: #{url || '(not set)'}"
+    min_session = get_config(sdb, "min_session_seconds")
+    default_book = get_config(sdb, "default_book_id")
+
+    puts "Grimmory URL: #{url || '(not set)'}"
     puts "Username: #{username || '(not set)'}"
     puts "Password: #{password ? '(set)' : '(not set)'}"
+    puts "Min session seconds: #{min_session || '60 (default)'}"
+    puts "Default book ID: #{default_book || '(not set)'}"
     sdb.close
   end
 end
@@ -387,80 +513,31 @@ namespace :sync do
     kobo_db_conn = SQLite3::Database.new(kobo_db)
     kobo_db_conn.results_as_hash = true
     sdb = state_db
+    min_seconds = (get_config(sdb, "min_session_seconds") || "60").to_i
 
-    events = kobo_db_conn.execute(<<~SQL)
-      SELECT Id, Type, Timestamp, Attributes, Metrics
-      FROM AnalyticsEvents
-      WHERE Type IN ('OpenContent', 'LeaveContent')
-      ORDER BY Timestamp ASC
-    SQL
-
-    sessions = []
-    open_events = {}
-
-    events.each do |event|
-      attrs = JSON.parse(event["Attributes"])
-      metrics = JSON.parse(event["Metrics"]) rescue {}
-      volumeid = attrs["volumeid"]
-
-      next unless volumeid
-
-      if event["Type"] == "OpenContent"
-        open_events[volumeid] = event
-      elsif event["Type"] == "LeaveContent" && open_events[volumeid]
-        open_event = open_events.delete(volumeid)
-
-        already_synced = sdb.get_first_value(
-          "SELECT 1 FROM synced_sessions WHERE open_event_id = ?",
-          open_event["Id"]
-        )
-
-        next if already_synced
-
-        open_attrs = JSON.parse(open_event["Attributes"])
-
-        title = kobo_db_conn.get_first_value(
-          "SELECT Title FROM content WHERE ContentID = ? AND ContentType = 6",
-          volumeid
-        )
-
-        sessions << {
-          open_event_id: open_event["Id"],
-          leave_event_id: event["Id"],
-          book_id: volumeid.to_i,
-          book_title: title || "Unknown",
-          start_time: open_event["Timestamp"],
-          end_time: event["Timestamp"],
-          duration_seconds: metrics["SecondsRead"] || 0,
-          start_progress: open_attrs["progress"].to_f,
-          end_progress: attrs["progress"].to_f,
-          start_location: "#{open_attrs['StartFile']}##{open_attrs['StartSpan']}",
-          end_location: "#{attrs['StartFile']}##{attrs['StartSpan']}",
-          pages_turned: metrics["PagesTurned"] || 0
-        }
-      end
-    end
+    sessions, skipped = extract_new_sessions(kobo_db_conn, sdb, min_seconds)
 
     if sessions.empty?
       puts "No new reading sessions to sync"
     else
       puts "=== Reading Sessions to Sync (#{sessions.size}) ==="
       sessions.each do |s|
-        progress_delta = s[:end_progress] - s[:start_progress]
-        puts "  \"#{s[:book_title]}\""
+        puts "  \"#{s[:book_title]}\"#{s[:orphan] ? ' (start derived — no open event)' : ''}"
         puts "    Time: #{s[:start_time]} → #{s[:end_time]}"
         puts "    Duration: #{s[:duration_seconds]}s (#{(s[:duration_seconds] / 60.0).round(1)} min)"
-        puts "    Progress: #{s[:start_progress]}% → #{s[:end_progress]}% (#{progress_delta >= 0 ? '+' : ''}#{progress_delta.round(1)}%)"
+        puts "    Progress: #{s[:start_progress]}% → #{s[:end_progress]}% (#{s[:progress_delta] >= 0 ? '+' : ''}#{s[:progress_delta].round(1)}%)"
         puts "    Pages turned: #{s[:pages_turned]}"
         puts
       end
     end
 
+    puts "Skipped #{skipped} short session(s) (< #{min_seconds}s)" if skipped > 0
+
     kobo_db_conn.close
     sdb.close
   end
 
-  desc "Sync reading sessions to BookLore"
+  desc "Sync reading sessions to Grimmory"
   task :run do
     require_kobo!
 
@@ -470,15 +547,21 @@ namespace :sync do
     password = get_config(sdb, "password")
 
     unless url && username && password
-      abort "Error: BookLore not configured. Run: rake booklore:configure"
+      abort "Error: Grimmory not configured. Run: rake grimmory:configure"
     end
+
+    min_seconds = (get_config(sdb, "min_session_seconds") || "60").to_i
+    default_book_id = get_config(sdb, "default_book_id")
 
     kobo_db_conn = SQLite3::Database.new(kobo_db)
     kobo_db_conn.results_as_hash = true
 
+    # Reinstall the preserve trigger if a reset or firmware update removed it
+    ensure_preserve_trigger!(kobo_db_conn)
+
     # Get JWT token
-    puts "Authenticating with BookLore..."
-    auth_uri = URI("#{url}/api/v1/auth/login")
+    puts "Authenticating with Grimmory..."
+    auth_uri = URI.join(url, "/api/v1/auth/login")
     http = Net::HTTP.new(auth_uri.host, auth_uri.port)
     http.use_ssl = auth_uri.scheme == "https"
 
@@ -495,59 +578,8 @@ namespace :sync do
     token = auth_data["accessToken"]
     puts "✓ Authenticated"
 
-    # Get events and pair them
-    events = kobo_db_conn.execute(<<~SQL)
-      SELECT Id, Type, Timestamp, Attributes, Metrics
-      FROM AnalyticsEvents
-      WHERE Type IN ('OpenContent', 'LeaveContent')
-      ORDER BY Timestamp ASC
-    SQL
-
-    sessions = []
-    open_events = {}
-
-    events.each do |event|
-      attrs = JSON.parse(event["Attributes"])
-      metrics = JSON.parse(event["Metrics"]) rescue {}
-      volumeid = attrs["volumeid"]
-
-      next unless volumeid
-
-      if event["Type"] == "OpenContent"
-        open_events[volumeid] = event
-      elsif event["Type"] == "LeaveContent" && open_events[volumeid]
-        open_event = open_events.delete(volumeid)
-
-        already_synced = sdb.get_first_value(
-          "SELECT 1 FROM synced_sessions WHERE open_event_id = ?",
-          open_event["Id"]
-        )
-
-        next if already_synced
-
-        open_attrs = JSON.parse(open_event["Attributes"])
-
-        title = kobo_db_conn.get_first_value(
-          "SELECT Title FROM content WHERE ContentID = ? AND ContentType = 6",
-          volumeid
-        )
-
-        sessions << {
-          open_event_id: open_event["Id"],
-          leave_event_id: event["Id"],
-          volume_id: volumeid,
-          book_id: volumeid.to_i,
-          book_title: title || "Unknown",
-          start_time: open_event["Timestamp"],
-          end_time: event["Timestamp"],
-          duration_seconds: metrics["SecondsRead"] || 0,
-          start_progress: open_attrs["progress"].to_f,
-          end_progress: attrs["progress"].to_f,
-          start_location: "#{open_attrs['StartFile']}##{open_attrs['StartSpan']}",
-          end_location: "#{attrs['StartFile']}##{attrs['StartSpan']}"
-        }
-      end
-    end
+    sessions, skipped = extract_new_sessions(kobo_db_conn, sdb, min_seconds)
+    puts "Skipped #{skipped} short session(s) (< #{min_seconds}s)" if skipped > 0
 
     if sessions.empty?
       puts "No new reading sessions to sync"
@@ -555,7 +587,7 @@ namespace :sync do
       puts "Syncing #{sessions.size} reading session(s)..."
 
       sessions.each do |s|
-        progress_delta = s[:end_progress] - s[:start_progress]
+        progress_delta = s[:progress_delta]
 
         payload = {
           bookId: s[:book_id],
@@ -570,7 +602,7 @@ namespace :sync do
           endLocation: s[:end_location]
         }
 
-        api_uri = URI("#{url}/api/v1/reading-sessions")
+        api_uri = URI.join(url, "/api/v1/reading-sessions")
         api_http = Net::HTTP.new(api_uri.host, api_uri.port)
         api_http.use_ssl = api_uri.scheme == "https"
 
@@ -588,12 +620,37 @@ namespace :sync do
           )
           puts "  ✓ Book #{s[:book_id]}: #{s[:duration_seconds]}s synced"
         elsif response.code == "404"
-          # Book not in BookLore — mark as synced so we don't retry
-          sdb.execute(
-            "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at) VALUES (?, ?, ?, ?)",
-            [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
-          )
-          puts "  ⊘ \"#{s[:book_title]}\" skipped (not in BookLore)"
+          if default_book_id
+            # Retry with default book, zero out progress to avoid marking it as completed
+            fallback_payload = payload.merge(
+              bookId: default_book_id.to_i,
+              startProgress: 0,
+              endProgress: 0,
+              progressDelta: 0
+            )
+            request2 = Net::HTTP::Post.new(api_uri)
+            request2["Content-Type"] = "application/json"
+            request2["Authorization"] = "Bearer #{token}"
+            request2.body = fallback_payload.to_json
+
+            retry_response = api_http.request(request2)
+            if retry_response.is_a?(Net::HTTPSuccess)
+              sdb.execute(
+                "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at, fallback) VALUES (?, ?, ?, ?, 1)",
+                [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
+              )
+              puts "  ✓ \"#{s[:book_title]}\" → default book #{default_book_id}: #{s[:duration_seconds]}s synced"
+            else
+              puts "  ✗ \"#{s[:book_title]}\" → default book #{default_book_id}: Failed (#{retry_response.code})"
+            end
+          else
+            # No default book — mark as synced so we don't retry
+            sdb.execute(
+              "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at, fallback) VALUES (?, ?, ?, ?, 1)",
+              [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
+            )
+            puts "  ⊘ \"#{s[:book_title]}\" skipped (not in Grimmory)"
+          end
         else
           puts "  ✗ Book #{s[:book_id]}: Failed (#{response.code}): #{response.body}"
         end
@@ -611,6 +668,32 @@ namespace :sync do
     count = sdb.get_first_value("SELECT COUNT(*) FROM synced_sessions")
     sdb.execute("DELETE FROM synced_sessions")
     puts "✓ Reset #{count} synced session(s)"
+    sdb.close
+  end
+
+  desc "Reset unknown/fallback sessions so they sync again"
+  task :reset_unknowns do
+    sdb = state_db
+    count = sdb.get_first_value("SELECT COUNT(*) FROM synced_sessions WHERE fallback = 1")
+
+    if count == 0
+      puts "No fallback sessions to reset"
+      sdb.close
+      next
+    end
+
+    puts "This will reset #{count} fallback session(s)."
+    puts "To avoid duplicates, delete the catch-all book in Grimmory first, then re-upload it."
+    print "Continue? [y/N]: "
+    answer = $stdin.gets.chomp.downcase
+
+    if answer == "y"
+      sdb.execute("DELETE FROM synced_sessions WHERE fallback = 1")
+      puts "✓ Reset #{count} fallback session(s) — will re-sync on next run"
+    else
+      puts "Aborted"
+    end
+
     sdb.close
   end
 
@@ -653,7 +736,7 @@ namespace :automation do
     sdb.close
 
     unless url && username
-      abort "Error: Configure BookLore first: rake booklore:configure"
+      abort "Error: Configure Grimmory first: rake grimmory:configure"
     end
 
     watch_path = preferred_kobo_volume
@@ -823,24 +906,7 @@ namespace :kobo do
     db = SQLite3::Database.new(kobo_db)
 
     # 1. Install preservation trigger
-    existing = db.get_first_value(
-      "SELECT name FROM sqlite_master WHERE type='trigger' AND name='PreserveAnalyticsEvents'"
-    )
-
-    if existing
-      puts "✓ Trigger 'PreserveAnalyticsEvents' already installed"
-    else
-      puts "Installing trigger to preserve AnalyticsEvents..."
-      db.execute <<~SQL
-        CREATE TRIGGER PreserveAnalyticsEvents
-        BEFORE DELETE ON AnalyticsEvents
-        BEGIN
-            SELECT RAISE(IGNORE);
-        END;
-      SQL
-      puts "✓ Trigger installed successfully"
-    end
-
+    ensure_preserve_trigger!(db)
     db.close
 
     # 2. Check if analytics will be gathered
@@ -855,7 +921,7 @@ namespace :kobo do
       puts "  No reading events will be recorded."
       puts "  Temporarily set api_endpoint to https://storeapi.kobo.com,"
       puts "  sync with Kobo's servers, accept the privacy consent,"
-      puts "  then restore the BookLore endpoint."
+      puts "  then restore the Grimmory endpoint."
     end
   end
 end
