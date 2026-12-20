@@ -40,13 +40,28 @@ end
 STATE_DIR = state_dir
 STATE_DB = "#{STATE_DIR}/state.db"
 
+def current_user
+  ENV["USER"] || ENV["LOGNAME"] || "root"
+end
+
+def kobo_volume?(path)
+  File.exist?("#{path}/.kobo/KoboReader.sqlite")
+end
+
 def default_kobo_volume_candidates
   if mac?
     ["/Volumes/KOBOeReader"]
   elsif linux?
-    user = ENV["USER"] || ENV["LOGNAME"] || "root"
-    ["/run/media/#{user}/KOBOeReader", "/media/#{user}/KOBOeReader"]
+    ["/run/media/#{current_user}/KOBOeReader", "/media/#{current_user}/KOBOeReader"]
   end
+end
+
+# Find a mounted Kobo on Linux: the default paths first, then any other
+# volume under the removable-media dirs (e.g. one mounted under another label).
+def detect_kobo_volume
+  candidates = default_kobo_volume_candidates +
+    Dir.glob(["/run/media/#{current_user}/*", "/media/#{current_user}/*"]).sort
+  candidates.find { |path| kobo_volume?(path) }
 end
 
 def preferred_kobo_volume
@@ -384,11 +399,7 @@ namespace :kobo do
       end
 
       default_path = default_kobo_volume_candidates.first
-      detected = default_kobo_volume_candidates.find { |p| File.exist?("#{p}/.kobo/KoboReader.sqlite") }
-      unless detected
-        dirs = (Dir["/media/#{user}/*"] rescue []) + (Dir["/run/media/#{user}/*"] rescue [])
-        detected = dirs.find { |d| File.directory?(d) && File.exist?("#{d}/.kobo/KoboReader.sqlite") }
-      end
+      detected = detect_kobo_volume
 
       if detected
         puts "Detected Kobo at: #{detected}"
