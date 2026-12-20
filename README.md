@@ -14,7 +14,7 @@ This tool:
 ## Setup
 
 ```bash
-bundle install
+./bin/setup
 ```
 
 ## First time setup
