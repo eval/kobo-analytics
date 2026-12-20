@@ -777,12 +777,20 @@ namespace :automation do
     elsif linux?
       FileUtils.mkdir_p(SYSTEMD_USER_DIR)
 
-      # Derive systemd mount unit name from path
-      mount_unit = watch_path.chomp("/").gsub("/", "-").sub(/\A-/, "") + ".mount"
+      # Let systemd derive the mount unit name: it escapes special characters
+      # in the path (e.g. "-" becomes "\x2d"), so a plain "/" => "-" is not enough
+      mount_unit = begin
+        IO.popen(["systemd-escape", "--path", "--suffix=mount", watch_path], &:read).to_s.strip
+      rescue Errno::ENOENT
+        ""
+      end
+      if mount_unit.empty? || !$?&.success?
+        abort "Error: Could not derive systemd mount unit for #{watch_path} (is systemd-escape available?)"
+      end
 
       service_dest = File.join(SYSTEMD_USER_DIR, "kobo-sync.service")
       service_content = File.read(File.join(SUPPORT_DIR, "kobo-sync.service"))
-      service_content.gsub!("{{MOUNT_UNIT}}", mount_unit)
+      service_content.gsub!("{{MOUNT_UNIT}}") { mount_unit }
       service_content.gsub!("{{SCRIPT_PATH}}", script_dest)
       service_content.gsub!("{{LOG_PATH}}", "#{STATE_DIR}/systemd.log")
       File.write(service_dest, service_content)
