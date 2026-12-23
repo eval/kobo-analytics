@@ -25,14 +25,16 @@ def ensure_supported_os!
   abort "Unsupported OS. This project supports macOS and Linux only. (Detected: #{RUBY_PLATFORM})"
 end
 
-# State directory: ~/.kobo-sync on macOS, XDG on Linux
+# State directory: ~/.kobo-sync on macOS, $XDG_STATE_HOME/kobo-sync on Linux.
+# It holds sync state, credentials and logs, so it belongs in the XDG state
+# dir and not in ~/.config (which people commit to dotfiles repos).
 def state_dir
   ensure_supported_os!
   if mac?
     File.expand_path("~/.kobo-sync")
   elsif linux?
-    base = ENV["XDG_CONFIG_HOME"]
-    base = File.expand_path("~/.config") if base.nil? || base.empty?
+    base = ENV["XDG_STATE_HOME"]
+    base = File.expand_path("~/.local/state") if base.nil? || base.empty?
     File.join(base, "kobo-sync")
   end
 end

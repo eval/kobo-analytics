@@ -66,7 +66,7 @@ NOTE: Setting this doesn't prevent you from buying books from the official Kobo 
 rake grimmory:configure
 ```
 
-Enter your Grimmory URL, username, and password. Credentials are stored in `~/.kobo-sync/state.db` (macOS) or `~/.config/kobo-sync/state.db` (Linux).
+Enter your Grimmory URL, username, and password. Credentials are stored in `~/.kobo-sync/state.db` (macOS) or `~/.local/state/kobo-sync/state.db` (Linux).
 
 On Linux, if the Kobo mount path hasn't been configured yet, you'll be prompted to set it (or run `rake kobo:config_volume` beforehand).
 
@@ -158,7 +158,7 @@ This keeps those sessions and their reading time instead of discarding them; the
 
 ## How Idempotency Works
 
-- Local state stored in `~/.kobo-sync/state.db` (macOS) or `~/.config/kobo-sync/state.db` (Linux)
+- Local state stored in `~/.kobo-sync/state.db` (macOS) or `~/.local/state/kobo-sync/state.db` (Linux)
 - Tracks which `LeaveContent` event IDs have been synced (one per session)
 - Re-running `sync:run` only sends new sessions
 - Use `sync:reset` to clear the sync state if needed
@@ -204,7 +204,7 @@ rake automation:logs       # Show automation logs
 
 ### Linux
 ```
-~/.config/kobo-sync/        # Or $XDG_CONFIG_HOME/kobo-sync/
+~/.local/state/kobo-sync/   # Or $XDG_STATE_HOME/kobo-sync/
 ├── state.db                # Sync state and credentials
 ├── sync.log                # Sync logs
 ├── systemd.log             # systemd service output
