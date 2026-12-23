@@ -177,11 +177,23 @@ end
 # One-time move away from the kobo-sync layout, where state.db also held the
 # settings: copy the sync state (else every session would be synced again)
 # and write the settings to config.yml. The old folder is left untouched.
+# There can be more than one old state.db (the folder moved once on Linux):
+# the one with the most synced sessions is the one that was in use.
+def synced_count(path)
+  db = SQLite3::Database.new(path, readonly: true)
+  db.get_first_value("SELECT COUNT(*) FROM synced_sessions").to_i
+rescue SQLite3::Exception
+  0
+ensure
+  db&.close
+end
+
 def migrate_legacy!
   return if @legacy_checked
   @legacy_checked = true
 
-  legacy_db = legacy_dirs.map { |dir| File.join(dir, "state.db") }.find { |path| File.exist?(path) }
+  legacy_db = legacy_dirs.map { |dir| File.join(dir, "state.db") }.select { |path| File.exist?(path) }
+    .max_by { |path| synced_count(path) }
   return unless legacy_db
 
   migrated = false
