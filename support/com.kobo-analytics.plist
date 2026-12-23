@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.kobo-sync</string>
+    <string>com.kobo-analytics</string>
     <key>WatchPaths</key>
     <array>
         <string>/Volumes/KOBOeReader</string>
@@ -15,8 +15,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>{{HOME}}/.kobo-sync/launchd.log</string>
+    <string>{{LOG_PATH}}</string>
     <key>StandardErrorPath</key>
-    <string>{{HOME}}/.kobo-sync/launchd.log</string>
+    <string>{{LOG_PATH}}</string>
 </dict>
 </plist>
