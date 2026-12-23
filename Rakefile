@@ -64,11 +64,16 @@ def detect_kobo_volume
   candidates.find { |path| kobo_volume?(path) }
 end
 
-def preferred_kobo_volume
+# Explicitly chosen mount path (saved config or KOBO_VOLUME), nil when none was set.
+def configured_kobo_volume
   sdb = state_db
   cfg = get_config(sdb, "kobo_volume")
   sdb.close
-  cfg || ENV["KOBO_VOLUME"] || default_kobo_volume_candidates.first
+  [cfg, ENV["KOBO_VOLUME"]].find { |v| v && !v.empty? }
+end
+
+def preferred_kobo_volume
+  configured_kobo_volume || default_kobo_volume_candidates.first
 end
 
 def resolve_kobo_volume
@@ -750,11 +755,16 @@ namespace :automation do
       abort "Error: Configure Grimmory first: rake grimmory:configure"
     end
 
-    watch_path = preferred_kobo_volume
-    if linux? && (watch_path.nil? || watch_path.empty?)
-      abort "Error: Set Kobo mount path first: rake kobo:config_volume"
+    if mac?
+      watch_path = preferred_kobo_volume
+    elsif linux?
+      # The mount point differs per distro (/run/media vs /media), so never guess:
+      # use the configured path, or the Kobo if it is mounted right now.
+      watch_path = configured_kobo_volume || detect_kobo_volume
+      unless watch_path
+        abort "Error: Kobo mount path unknown. Mount the Kobo or run: rake kobo:config_volume"
+      end
     end
-    watch_path ||= "/Volumes/KOBOeReader" if mac?
     kobo_db_path = "#{watch_path}/.kobo/KoboReader.sqlite"
 
     FileUtils.mkdir_p(STATE_DIR)
