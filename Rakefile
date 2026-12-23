@@ -310,27 +310,69 @@ def ensure_preserve_trigger!(db)
   end
 end
 
+# A session is identified by its LeaveContent event. open_event_id is only kept
+# for reference: it is NULL for sessions without a usable OpenContent.
+def ensure_synced_sessions!(db)
+  db.execute <<~SQL
+    CREATE TABLE IF NOT EXISTS synced_sessions (
+      leave_event_id TEXT PRIMARY KEY,
+      open_event_id TEXT,
+      book_id INTEGER,
+      synced_at TEXT,
+      fallback INTEGER DEFAULT 0
+    )
+  SQL
+
+  columns = db.execute("PRAGMA table_info(synced_sessions)")
+  name = ->(c) { c.is_a?(Hash) ? c["name"] : c[1] }
+  pk = ->(c) { (c.is_a?(Hash) ? c["pk"] : c[5]).to_i > 0 }
+  return if columns.any? { |c| name.(c) == "leave_event_id" && pk.(c) }
+
+  # Older layout: open_event_id was the primary key. Two sessions could then
+  # not share an OpenContent event, which made recording a session fail after
+  # it was already sent. Rebuild with leave_event_id as the key.
+  fallback = columns.any? { |c| name.(c) == "fallback" } ? "fallback" : "0"
+  db.transaction do
+    db.execute("ALTER TABLE synced_sessions RENAME TO synced_sessions_old")
+    db.execute("DROP INDEX IF EXISTS idx_synced_leave_event")
+    db.execute <<~SQL
+      CREATE TABLE synced_sessions (
+        leave_event_id TEXT PRIMARY KEY,
+        open_event_id TEXT,
+        book_id INTEGER,
+        synced_at TEXT,
+        fallback INTEGER DEFAULT 0
+      )
+    SQL
+    db.execute <<~SQL
+      INSERT OR IGNORE INTO synced_sessions (leave_event_id, open_event_id, book_id, synced_at, fallback)
+      SELECT leave_event_id, open_event_id, book_id, synced_at, #{fallback}
+      FROM synced_sessions_old
+      WHERE leave_event_id IS NOT NULL
+    SQL
+    db.execute("DROP TABLE synced_sessions_old")
+  end
+end
+
+# Returns false (and says why) when the session could not be recorded, so one
+# failure does not stop the sessions after it.
+def record_synced(sdb, session, fallback: false)
+  sdb.execute(
+    "INSERT OR REPLACE INTO synced_sessions (leave_event_id, open_event_id, book_id, synced_at, fallback) VALUES (?, ?, ?, ?, ?)",
+    [session[:leave_event_id], session[:open_event_id], session[:book_id], Time.now.utc.iso8601, fallback ? 1 : 0]
+  )
+  true
+rescue SQLite3::Exception => e
+  warn "  ! Session #{session[:leave_event_id]} was sent but not recorded (#{e.message}); it will be sent again next run"
+  false
+end
+
 def state_db
   migrate_legacy!
   FileUtils.mkdir_p(STATE_DIR)
 
   db = SQLite3::Database.new(STATE_DB)
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS synced_sessions (
-      open_event_id TEXT PRIMARY KEY,
-      leave_event_id TEXT,
-      book_id INTEGER,
-      synced_at TEXT
-    )
-  SQL
-  # Add fallback column if missing (migration)
-  columns = db.execute("PRAGMA table_info(synced_sessions)").map { |c| c[1] }
-  unless columns.include?("fallback")
-    db.execute("ALTER TABLE synced_sessions ADD COLUMN fallback INTEGER DEFAULT 0")
-  end
-  # Dedup is keyed on leave_event_id (open_event_id is NULL for orphan
-  # LeaveContent sessions; SQLite permits multiple NULLs in a TEXT PRIMARY KEY).
-  db.execute("CREATE INDEX IF NOT EXISTS idx_synced_leave_event ON synced_sessions(leave_event_id)")
+  ensure_synced_sessions!(db)
   db
 end
 
@@ -366,6 +408,20 @@ end
 # Dedup key is leave_event_id (the canonical end-of-session record, always
 # present). Rows synced under the old scheme also stored leave_event_id, so
 # this stays backward-compatible.
+# How much longer than the time read plus idle time a session may last and
+# still be matched with its OpenContent. In 462 real sessions the time between
+# open and leave was never longer than SecondsRead + IdleTime.
+STALE_OPEN_SLACK_SECONDS = 10 * 60
+
+# An OpenContent whose LeaveContent never arrived (crash, empty battery) stays
+# around. It must not become the start of a session days later.
+def stale_open_event?(open_event, end_time, duration_seconds, idle_seconds)
+  gap = Time.parse(end_time) - Time.parse(open_event["Timestamp"])
+  gap > duration_seconds.to_f + idle_seconds.to_f + STALE_OPEN_SLACK_SECONDS
+rescue ArgumentError, TypeError
+  true
+end
+
 def extract_new_sessions(kobo_db, sdb, min_seconds)
   events = kobo_db.execute(<<~SQL)
     SELECT Id, Type, Timestamp, Attributes, Metrics
@@ -393,6 +449,11 @@ def extract_new_sessions(kobo_db, sdb, min_seconds)
     # LeaveContent: the authoritative session record.
     leave_event_id = event["Id"]
 
+    # Every LeaveContent uses up the open event of its book, also when the
+    # session was synced before: otherwise a later LeaveContent without an
+    # OpenContent of its own would pick up this old one.
+    open_event = open_events.delete(volumeid)
+
     already_synced = sdb.get_first_value(
       "SELECT 1 FROM synced_sessions WHERE leave_event_id = ?",
       leave_event_id
@@ -404,7 +465,7 @@ def extract_new_sessions(kobo_db, sdb, min_seconds)
     end_progress = attrs["progress"].to_f
     end_location = "#{attrs['StartFile']}##{attrs['StartSpan']}"
 
-    open_event = open_events.delete(volumeid)
+    open_event = nil if open_event && stale_open_event?(open_event, end_time, duration_seconds, metrics["IdleTime"])
     if open_event
       open_attrs = JSON.parse(open_event["Attributes"]) rescue {}
       open_event_id = open_event["Id"]
@@ -450,6 +511,11 @@ def extract_new_sessions(kobo_db, sdb, min_seconds)
   skipped = sessions.count { |s| s[:duration_seconds] < min_seconds }
   sessions.reject! { |s| s[:duration_seconds] < min_seconds }
   [sessions, skipped]
+end
+
+desc "Run the tests"
+task :test do
+  ruby "test/sessions_test.rb"
 end
 
 namespace :kobo do
@@ -791,10 +857,7 @@ namespace :sync do
         response = api_http.request(request)
 
         if response.is_a?(Net::HTTPSuccess)
-          sdb.execute(
-            "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at) VALUES (?, ?, ?, ?)",
-            [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
-          )
+          record_synced(sdb, s)
           puts "  ✓ Book #{s[:book_id]}: #{s[:duration_seconds]}s synced"
         elsif response.code == "404"
           if default_book_id
@@ -812,20 +875,14 @@ namespace :sync do
 
             retry_response = api_http.request(request2)
             if retry_response.is_a?(Net::HTTPSuccess)
-              sdb.execute(
-                "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at, fallback) VALUES (?, ?, ?, ?, 1)",
-                [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
-              )
+              record_synced(sdb, s, fallback: true)
               puts "  ✓ \"#{s[:book_title]}\" → default book #{default_book_id}: #{s[:duration_seconds]}s synced"
             else
               puts "  ✗ \"#{s[:book_title]}\" → default book #{default_book_id}: Failed (#{retry_response.code})"
             end
           else
             # No default book — mark as synced so we don't retry
-            sdb.execute(
-              "INSERT INTO synced_sessions (open_event_id, leave_event_id, book_id, synced_at, fallback) VALUES (?, ?, ?, ?, 1)",
-              [s[:open_event_id], s[:leave_event_id], s[:book_id], Time.now.utc.iso8601]
-            )
+            record_synced(sdb, s, fallback: true)
             puts "  ⊘ \"#{s[:book_title]}\" skipped (not in Grimmory)"
           end
         else
