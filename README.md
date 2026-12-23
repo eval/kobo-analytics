@@ -1,4 +1,4 @@
-# Kobo Sync for Grimmory (formerly Booklore)
+# Kobo Analytics for Grimmory (formerly Booklore)
 
 Sync reading sessions from your Kobo e-reader to your [Grimmory](https://github.com/grimmory-tools/grimmory) instance.
 
@@ -66,7 +66,7 @@ NOTE: Setting this doesn't prevent you from buying books from the official Kobo 
 rake grimmory:configure
 ```
 
-Enter your Grimmory URL, username, and password. Credentials are stored in `~/.kobo-sync/state.db` (macOS) or `~/.local/state/kobo-sync/state.db` (Linux).
+Enter your Grimmory URL, username, and password. They are saved to the config file, see [Configuration](#configuration).
 
 On Linux, if the Kobo mount path hasn't been configured yet, you'll be prompted to set it (or run `rake kobo:config_volume` beforehand).
 
@@ -145,6 +145,60 @@ If you need to delete and re-upload the catch-all book (e.g. to change the cover
 
 Sessions shorter than `min_session_seconds` (default: 60) are filtered out in both `sync:preview` and `sync:run` to skip accidental book opens. Configure via `rake grimmory:configure`.
 
+## Configuration
+
+Settings live in a YAML file, separate from the sync state:
+
+- macOS: `~/.kobo-analytics/config.yml`
+- Linux: `~/.config/kobo-analytics/config.yml` (or `$XDG_CONFIG_HOME/kobo-analytics/config.yml`)
+
+```yaml
+grimmory:
+  url: "https://grimmory.example.com"
+  username: "reader"
+  password: "s3cret"
+
+kobo:
+  # Where the Kobo gets mounted (Linux)
+  volume: "/run/media/reader/KOBOeReader"
+
+sync:
+  # Shorter sessions are skipped (accidental opens)
+  min_session_seconds: 60
+  # Book that receives the sessions of books Grimmory does not know
+  default_book_id: 96
+```
+
+`rake grimmory:configure` and `rake kobo:config_volume` write this file (readable by you only, as it holds the password), and `rake grimmory:config` shows what is in effect.
+
+The file is loaded with [nero](https://github.com/eval/nero), so you can also edit it by hand and use its YAML-tags. To keep the password out of the file, let it come from the keyring of your OS (the Keychain on macOS, the Secret Service on Linux):
+
+```yaml
+grimmory:
+  username: "reader"
+  password: !secret/keyring [grimmory, reader]   # [service, account]
+```
+
+Store the password once (both commands ask for it):
+
+```bash
+# Linux (secret-tool is part of libsecret)
+secret-tool store --label=Grimmory service grimmory account reader
+
+# macOS
+security add-generic-password -U -s grimmory -a reader -w
+```
+
+Only `rake sync:run` needs the password. The other tasks keep working when the entry is missing or the keyring is locked, and `rake grimmory:config` then shows `Password: (not set)`.
+
+An environment variable works as well (`password: !env GRIMMORY_PASSWORD`), but mind that the automatic sync runs from launchd/systemd, which does not see the variables of your shell.
+
+A file with tags is yours to maintain: the rake tasks will not rewrite it.
+
+### Coming from kobo-sync
+
+This project used to be called `kobo-sync` and kept settings and sync state together in one `state.db` (in `~/.kobo-sync`, or `~/.config/kobo-sync` on Linux). The first task you run copies the sync state to the new location and writes the settings to `config.yml`; the old folder is left as is and can be removed afterwards. Run `rake automation:install` again to replace the automation installed under the old name.
+
 ## How Reading Time Is Calculated
 
 Each `LeaveContent` event is one reading session. The time read comes straight from that event's `SecondsRead` metric — it is **not** inferred from the wall-clock gap between opening and leaving a book.
@@ -158,7 +212,7 @@ This keeps those sessions and their reading time instead of discarding them; the
 
 ## How Idempotency Works
 
-- Local state stored in `~/.kobo-sync/state.db` (macOS) or `~/.local/state/kobo-sync/state.db` (Linux)
+- Local state stored in `~/.kobo-analytics/state.db` (macOS) or `~/.local/state/kobo-analytics/state.db` (Linux)
 - Tracks which `LeaveContent` event IDs have been synced (one per session)
 - Re-running `sync:run` only sends new sessions
 - Use `sync:reset` to clear the sync state if needed
@@ -193,26 +247,31 @@ rake automation:logs       # Show automation logs
 
 ### macOS
 ```
-~/.kobo-sync/
-├── state.db                # Sync state and credentials
-├── sync.log                # Sync logs
-└── kobo-sync-on-mount.sh   # Installed sync script
+~/.kobo-analytics/
+├── config.yml                   # Settings (Grimmory credentials)
+├── state.db                     # Sync state
+├── sync.log                     # Sync logs
+├── launchd.log                  # launchd agent output
+└── kobo-analytics-on-mount.sh   # Installed sync script
 
 ~/Library/LaunchAgents/
-└── com.kobo-sync.plist     # launchd agent (when automation installed)
+└── com.kobo-analytics.plist     # launchd agent (when automation installed)
 ```
 
 ### Linux
 ```
-~/.local/state/kobo-sync/   # Or $XDG_STATE_HOME/kobo-sync/
-├── state.db                # Sync state and credentials
-├── sync.log                # Sync logs
-├── systemd.log             # systemd service output
-└── kobo-sync-on-mount.sh   # Installed sync script
+~/.config/kobo-analytics/        # Or $XDG_CONFIG_HOME/kobo-analytics/
+└── config.yml                   # Settings (Grimmory credentials, mount path)
 
-~/.config/systemd/user/
-├── kobo-sync.service                       # systemd service (when automation installed)
-└── <mount-unit>.wants/kobo-sync.service    # WantedBy symlink
+~/.local/state/kobo-analytics/   # Or $XDG_STATE_HOME/kobo-analytics/
+├── state.db                     # Sync state
+├── sync.log                     # Sync logs
+├── systemd.log                  # systemd service output
+└── kobo-analytics-on-mount.sh   # Installed sync script
+
+~/.config/systemd/user/          # Or $XDG_CONFIG_HOME/systemd/user/
+├── kobo-analytics.service                       # systemd service (when automation installed)
+└── <mount-unit>.wants/kobo-analytics.service    # WantedBy symlink
 ```
 
 ## Data Flow

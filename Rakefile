@@ -6,6 +6,7 @@ require "net/http"
 require "uri"
 require "time"
 require "fileutils"
+require "nero/keyring"
 
 # Supported platforms: macOS, Linux. All OS-specific logic uses "if mac? ... elsif linux?".
 def platform
@@ -25,22 +26,205 @@ def ensure_supported_os!
   abort "Unsupported OS. This project supports macOS and Linux only. (Detected: #{RUBY_PLATFORM})"
 end
 
-# State directory: ~/.kobo-sync on macOS, $XDG_STATE_HOME/kobo-sync on Linux.
-# It holds sync state, credentials and logs, so it belongs in the XDG state
-# dir and not in ~/.config (which people commit to dotfiles repos).
-def state_dir
+APP_NAME = "kobo-analytics"
+LEGACY_APP_NAME = "kobo-sync" # the project's name before the rename
+
+def xdg_dir(var, default)
+  dir = ENV[var]
+  (dir.nil? || dir.empty?) ? File.expand_path(default) : dir
+end
+
+# Config (config.yml: yours to edit) and state (sync bookkeeping, logs,
+# installed script) are kept apart.
+#   macOS: both in ~/.kobo-analytics
+#   Linux: $XDG_CONFIG_HOME/kobo-analytics and $XDG_STATE_HOME/kobo-analytics
+def config_dir
   ensure_supported_os!
   if mac?
-    File.expand_path("~/.kobo-sync")
+    File.expand_path("~/.#{APP_NAME}")
   elsif linux?
-    base = ENV["XDG_STATE_HOME"]
-    base = File.expand_path("~/.local/state") if base.nil? || base.empty?
-    File.join(base, "kobo-sync")
+    File.join(xdg_dir("XDG_CONFIG_HOME", "~/.config"), APP_NAME)
   end
 end
 
+def state_dir
+  ensure_supported_os!
+  if mac?
+    File.expand_path("~/.#{APP_NAME}")
+  elsif linux?
+    File.join(xdg_dir("XDG_STATE_HOME", "~/.local/state"), APP_NAME)
+  end
+end
+
+# Where earlier versions (named kobo-sync) kept state and settings together.
+def legacy_dirs
+  if mac?
+    [File.expand_path("~/.#{LEGACY_APP_NAME}")]
+  elsif linux?
+    [File.join(xdg_dir("XDG_STATE_HOME", "~/.local/state"), LEGACY_APP_NAME),
+      File.join(xdg_dir("XDG_CONFIG_HOME", "~/.config"), LEGACY_APP_NAME)]
+  end
+end
+
+CONFIG_FILE = File.join(config_dir, "config.yml")
 STATE_DIR = state_dir
 STATE_DB = "#{STATE_DIR}/state.db"
+DEFAULT_MIN_SESSION_SECONDS = 60
+
+# The config as a Hash with string keys, loaded with nero so values can use
+# its YAML-tags (e.g. `password: !env GRIMMORY_PASSWORD`).
+def config
+  @config ||= load_config
+end
+
+# By default the config is loaded leniently: a value that cannot be resolved
+# (keyring entry missing or locked, env-var not set) is nil, so tasks that
+# do not need the password keep working. A task that does need it calls this
+# first: from then on every problem in the config is an error.
+def require_secrets!
+  @config_strict = true
+  @config = nil
+end
+
+def load_config
+  migrate_legacy!
+  return {} unless File.exist?(CONFIG_FILE)
+  loaded = Nero.load_file(CONFIG_FILE, all_optional: !@config_strict)
+  loaded.is_a?(Hash) ? loaded : {}
+rescue Nero::ParseError => e
+  abort "Error: problems in #{CONFIG_FILE}:\n" + e.errors.map { |err| "  - #{err.message}" }.join("\n")
+rescue Psych::SyntaxError => e
+  abort "Error: #{CONFIG_FILE} is not valid YAML: #{e.message}"
+end
+
+# A setting, or nil when it is absent or blank: cfg("grimmory", "url")
+def cfg(*path)
+  value = config.dig(*path)
+  (value.nil? || value.to_s.strip.empty?) ? nil : value
+end
+
+def min_session_seconds
+  (cfg("sync", "min_session_seconds") || DEFAULT_MIN_SESSION_SECONDS).to_i
+end
+
+# true when the config has YAML-tags: then it's maintained by hand, as
+# rewriting it from the tasks would replace the tags by their current values.
+def config_uses_tags?
+  File.exist?(CONFIG_FILE) && File.read(CONFIG_FILE).match?(/^[^#\n]*:\s+!\S/)
+end
+
+def require_writable_config!
+  return unless config_uses_tags?
+  abort "Error: #{CONFIG_FILE} uses YAML-tags, so it is not rewritten. Edit it by hand."
+end
+
+def render_config(values)
+  line = lambda do |section, key, placeholder|
+    value = values.dig(section, key)
+    if value.nil? || value.to_s.strip.empty?
+      "  # #{key}: #{placeholder}"
+    else
+      "  #{key}: #{value.is_a?(Integer) ? value : value.to_s.to_json}"
+    end
+  end
+
+  <<~YAML
+    # #{APP_NAME} configuration, loaded with nero (https://github.com/eval/nero).
+    #
+    # `rake grimmory:configure` and `rake kobo:config_volume` rewrite this file.
+    # You can also edit it by hand and use nero's YAML-tags, e.g. to keep the
+    # password out of this file:
+    #   password: !env GRIMMORY_PASSWORD
+    # ...or using the keyring:
+    #   password: !secret/keyring [ grimmory, user ]
+    # A file with tags is left alone by those tasks.
+
+    grimmory:
+    #{line.("grimmory", "url", "https://grimmory.example.com")}
+    #{line.("grimmory", "username", "your-username")}
+    #{line.("grimmory", "password", "your-password")}
+
+    kobo:
+      # Where the Kobo gets mounted (Linux)
+    #{line.("kobo", "volume", "/run/media/#{current_user}/KOBOeReader")}
+
+    sync:
+      # Shorter sessions are skipped (accidental opens)
+    #{line.("sync", "min_session_seconds", DEFAULT_MIN_SESSION_SECONDS)}
+      # Book that receives the sessions of books Grimmory doesn't know
+    #{line.("sync", "default_book_id", 123)}
+  YAML
+end
+
+def write_config(values)
+  FileUtils.mkdir_p(File.dirname(CONFIG_FILE))
+  File.write(CONFIG_FILE, render_config(values), perm: 0o600)
+  File.chmod(0o600, CONFIG_FILE) # it holds the password
+  @config = nil
+end
+
+# Merge `changes` (e.g. {"kobo" => {"volume" => path}}) into the config file.
+def update_config(changes)
+  require_writable_config!
+  merged = config.merge(changes) { |_, old, new| old.is_a?(Hash) && new.is_a?(Hash) ? old.merge(new) : new }
+  write_config(merged)
+end
+
+def integer_or_string(value)
+  value.to_s.match?(/\A\d+\z/) ? value.to_s.to_i : value
+end
+
+# One-time move away from the kobo-sync layout, where state.db also held the
+# settings: copy the sync state (else every session would be synced again)
+# and write the settings to config.yml. The old folder is left untouched.
+def migrate_legacy!
+  return if @legacy_checked
+  @legacy_checked = true
+
+  legacy_db = legacy_dirs.map { |dir| File.join(dir, "state.db") }.find { |path| File.exist?(path) }
+  return unless legacy_db
+
+  migrated = false
+  unless File.exist?(STATE_DB)
+    FileUtils.mkdir_p(STATE_DIR)
+    FileUtils.cp(legacy_db, STATE_DB)
+    puts "Migrated sync state: #{legacy_db} => #{STATE_DB}"
+    migrated = true
+  end
+
+  unless File.exist?(CONFIG_FILE)
+    old = begin
+      db = SQLite3::Database.new(legacy_db, readonly: true)
+      db.execute("SELECT key, value FROM config").to_h
+    rescue SQLite3::Exception
+      {}
+    ensure
+      db&.close
+    end
+
+    if old.any?
+      write_config(
+        "grimmory" => {"url" => old["booklore_url"], "username" => old["username"], "password" => old["password"]},
+        "kobo" => {"volume" => old["kobo_volume"]},
+        "sync" => {
+          "min_session_seconds" => integer_or_string(old["min_session_seconds"]),
+          "default_book_id" => integer_or_string(old["default_book_id"])
+        }
+      )
+      puts "Migrated settings: #{legacy_db} => #{CONFIG_FILE}"
+      migrated = true
+    end
+  end
+
+  return unless migrated
+
+  # The settings (incl. the password) now live in config.yml only
+  db = SQLite3::Database.new(STATE_DB)
+  db.execute("DROP TABLE IF EXISTS config")
+  db.execute("VACUUM")
+  db.close
+  puts "#{File.dirname(legacy_db)} is no longer used and can be removed."
+end
 
 def current_user
   ENV["USER"] || ENV["LOGNAME"] || "root"
@@ -66,12 +250,9 @@ def detect_kobo_volume
   candidates.find { |path| kobo_volume?(path) }
 end
 
-# Explicitly chosen mount path (saved config or KOBO_VOLUME), nil when none was set.
+# Explicitly chosen mount path (config.yml or KOBO_VOLUME), nil when none was set.
 def configured_kobo_volume
-  sdb = state_db
-  cfg = get_config(sdb, "kobo_volume")
-  sdb.close
-  [cfg, ENV["KOBO_VOLUME"]].find { |v| v && !v.empty? }
+  [cfg("kobo", "volume"), ENV["KOBO_VOLUME"]].map(&:to_s).find { |v| !v.empty? }
 end
 
 def preferred_kobo_volume
@@ -127,6 +308,7 @@ def ensure_preserve_trigger!(db)
 end
 
 def state_db
+  migrate_legacy!
   FileUtils.mkdir_p(STATE_DIR)
 
   db = SQLite3::Database.new(STATE_DB)
@@ -146,22 +328,7 @@ def state_db
   # Dedup is keyed on leave_event_id (open_event_id is NULL for orphan
   # LeaveContent sessions; SQLite permits multiple NULLs in a TEXT PRIMARY KEY).
   db.execute("CREATE INDEX IF NOT EXISTS idx_synced_leave_event ON synced_sessions(leave_event_id)")
-
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS config (
-      key TEXT PRIMARY KEY,
-      value TEXT
-    )
-  SQL
   db
-end
-
-def get_config(db, key)
-  db.get_first_value("SELECT value FROM config WHERE key = ?", key)
-end
-
-def set_config(db, key, value)
-  db.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", [key, value])
 end
 
 def read_kobo_sync_url
@@ -392,9 +559,8 @@ namespace :kobo do
       puts "On macOS the default /Volumes/KOBOeReader is used."
       puts "Set KOBO_VOLUME to override."
     elsif linux?
-      sdb = state_db
-      current = get_config(sdb, "kobo_volume")
-      sdb.close
+      require_writable_config!
+      current = cfg("kobo", "volume")
 
       if current
         puts "Current Kobo mount path: #{current}"
@@ -428,9 +594,7 @@ namespace :kobo do
         path = default_path if path.empty?
       end
 
-      sdb = state_db
-      set_config(sdb, "kobo_volume", path)
-      sdb.close
+      update_config("kobo" => {"volume" => path})
       @kobo_volume = nil
       puts "✓ Kobo mount path saved: #{path}"
     end
@@ -439,23 +603,19 @@ end
 
 def ensure_kobo_volume_configured_on_linux
   return unless linux?
-  sdb = state_db
-  configured = get_config(sdb, "kobo_volume")
-  sdb.close
-  return if configured
+  return if cfg("kobo", "volume")
   Rake::Task["kobo:config_volume"].invoke
 end
 
 namespace :grimmory do
   desc "Configure Grimmory API connection"
   task :configure do
+    require_writable_config!
     ensure_kobo_volume_configured_on_linux
 
-    sdb = state_db
-
-    current_url = get_config(sdb, "booklore_url")
-    current_username = get_config(sdb, "username")
-    current_password = get_config(sdb, "password")
+    current_url = cfg("grimmory", "url")
+    current_username = cfg("grimmory", "username")
+    current_password = cfg("grimmory", "password")
 
     # Try to detect URL from Kobo config if no current value
     detected_url = nil
@@ -469,57 +629,52 @@ namespace :grimmory do
     if default_url
       print "Grimmory URL [#{default_url}]: "
       url_input = $stdin.gets.chomp
-      set_config(sdb, "booklore_url", url_input.empty? ? default_url : url_input)
+      url = url_input.empty? ? default_url : url_input
     else
       print "Grimmory URL (e.g., https://grimmory.example.com): "
-      set_config(sdb, "booklore_url", $stdin.gets.chomp)
+      url = $stdin.gets.chomp
     end
 
     print "Username#{current_username ? " [#{current_username}]" : ""}: "
     username_input = $stdin.gets.chomp
-    set_config(sdb, "username", username_input.empty? && current_username ? current_username : username_input)
+    username = (username_input.empty? && current_username) ? current_username : username_input
 
     print "Password#{current_password ? " [unchanged]" : ""}: "
     system("stty -echo")
     password_input = $stdin.gets.chomp
     system("stty echo")
     puts
-    set_config(sdb, "password", password_input.empty? && current_password ? current_password : password_input)
+    password = (password_input.empty? && current_password) ? current_password : password_input
 
-    current_min = get_config(sdb, "min_session_seconds") || "60"
+    current_min = min_session_seconds
     print "Minimum session duration in seconds [#{current_min}]: "
     min_input = $stdin.gets.chomp
-    set_config(sdb, "min_session_seconds", min_input.empty? ? current_min : min_input)
 
-    current_default_book = get_config(sdb, "default_book_id")
+    current_default_book = cfg("sync", "default_book_id")
     print "Default book ID for unknown books#{current_default_book ? " [#{current_default_book}]" : " (leave blank to skip)"}: "
     book_input = $stdin.gets.chomp
-    if book_input.empty?
-      set_config(sdb, "default_book_id", current_default_book) if current_default_book
-    else
-      set_config(sdb, "default_book_id", book_input)
-    end
 
-    puts "✓ Configuration saved to #{STATE_DB}"
-    sdb.close
+    update_config(
+      "grimmory" => {"url" => url, "username" => username, "password" => password},
+      "sync" => {
+        "min_session_seconds" => min_input.empty? ? current_min : integer_or_string(min_input),
+        "default_book_id" => book_input.empty? ? current_default_book : integer_or_string(book_input)
+      }
+    )
+
+    puts "✓ Configuration saved to #{CONFIG_FILE}"
   end
 
   desc "Show current configuration"
   task :config do
-    sdb = state_db
-    url = get_config(sdb, "booklore_url")
-    username = get_config(sdb, "username")
-    password = get_config(sdb, "password")
-
-    min_session = get_config(sdb, "min_session_seconds")
-    default_book = get_config(sdb, "default_book_id")
-
-    puts "Grimmory URL: #{url || '(not set)'}"
-    puts "Username: #{username || '(not set)'}"
-    puts "Password: #{password ? '(set)' : '(not set)'}"
-    puts "Min session seconds: #{min_session || '60 (default)'}"
-    puts "Default book ID: #{default_book || '(not set)'}"
-    sdb.close
+    config # runs a pending migration before reporting
+    puts "Config file: #{CONFIG_FILE}#{File.exist?(CONFIG_FILE) ? "" : " (not created yet)"}"
+    puts "Grimmory URL: #{cfg("grimmory", "url") || "(not set)"}"
+    puts "Username: #{cfg("grimmory", "username") || "(not set)"}"
+    puts "Password: #{cfg("grimmory", "password") ? "(set)" : "(not set)"}"
+    puts "Kobo mount path: #{cfg("kobo", "volume") || "(not set)"}" if linux?
+    puts "Min session seconds: #{cfg("sync", "min_session_seconds") || "#{DEFAULT_MIN_SESSION_SECONDS} (default)"}"
+    puts "Default book ID: #{cfg("sync", "default_book_id") || "(not set)"}"
   end
 end
 
@@ -531,7 +686,7 @@ namespace :sync do
     kobo_db_conn = SQLite3::Database.new(kobo_db)
     kobo_db_conn.results_as_hash = true
     sdb = state_db
-    min_seconds = (get_config(sdb, "min_session_seconds") || "60").to_i
+    min_seconds = min_session_seconds
 
     sessions, skipped = extract_new_sessions(kobo_db_conn, sdb, min_seconds)
 
@@ -557,19 +712,20 @@ namespace :sync do
 
   desc "Sync reading sessions to Grimmory"
   task :run do
+    require_secrets!
     require_kobo!
 
     sdb = state_db
-    url = get_config(sdb, "booklore_url")
-    username = get_config(sdb, "username")
-    password = get_config(sdb, "password")
+    url = cfg("grimmory", "url")&.to_s
+    username = cfg("grimmory", "username")&.to_s
+    password = cfg("grimmory", "password")&.to_s
 
     unless url && username && password
       abort "Error: Grimmory not configured. Run: rake grimmory:configure"
     end
 
-    min_seconds = (get_config(sdb, "min_session_seconds") || "60").to_i
-    default_book_id = get_config(sdb, "default_book_id")
+    min_seconds = min_session_seconds
+    default_book_id = cfg("sync", "default_book_id")
 
     kobo_db_conn = SQLite3::Database.new(kobo_db)
     kobo_db_conn.results_as_hash = true
@@ -741,19 +897,52 @@ namespace :sync do
 end
 
 SUPPORT_DIR = File.expand_path("support", __dir__)
-LAUNCHD_LABEL = "com.kobo-sync"
+LAUNCHD_LABEL = "com.#{APP_NAME}"
 LAUNCHD_PLIST = File.expand_path("~/Library/LaunchAgents/#{LAUNCHD_LABEL}.plist")
-SYSTEMD_USER_DIR = File.expand_path("~/.config/systemd/user")
+LEGACY_LAUNCHD_PLIST = File.expand_path("~/Library/LaunchAgents/com.#{LEGACY_APP_NAME}.plist")
+SYSTEMD_USER_DIR = File.join(xdg_dir("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
+SYSTEMD_SERVICE = "#{APP_NAME}.service"
+LEGACY_SYSTEMD_SERVICE = "#{LEGACY_APP_NAME}.service"
+MOUNT_SCRIPT = "#{APP_NAME}-on-mount.sh"
+
+# Remove the launchd agent installed under the old name. Returns true if there was one.
+def remove_legacy_launchd_agent
+  return false unless File.exist?(LEGACY_LAUNCHD_PLIST)
+  system("launchctl unload #{LEGACY_LAUNCHD_PLIST} 2>/dev/null")
+  File.delete(LEGACY_LAUNCHD_PLIST)
+  true
+end
+
+# Remove the systemd service and its WantedBy symlinks, under the current and
+# the old name, and for whatever mount unit they were bound to. Returns true
+# if anything was removed.
+def remove_systemd_units
+  removed = false
+
+  [SYSTEMD_SERVICE, LEGACY_SYSTEMD_SERVICE].each do |service|
+    Dir[File.join(SYSTEMD_USER_DIR, "*.mount.wants")].each do |wants_dir|
+      link = File.join(wants_dir, service)
+      if File.symlink?(link)
+        File.delete(link)
+        removed = true
+      end
+      Dir.rmdir(wants_dir) if Dir.empty?(wants_dir)
+    end
+
+    service_path = File.join(SYSTEMD_USER_DIR, service)
+    if File.exist?(service_path)
+      File.delete(service_path)
+      removed = true
+    end
+  end
+
+  removed
+end
 
 namespace :automation do
   desc "Install auto-sync when Kobo is mounted (launchd on macOS, systemd on Linux)"
   task :install do
-    sdb = state_db
-    url = get_config(sdb, "booklore_url")
-    username = get_config(sdb, "username")
-    sdb.close
-
-    unless url && username
+    unless cfg("grimmory", "url") && cfg("grimmory", "username")
       abort "Error: Configure Grimmory first: rake grimmory:configure"
     end
 
@@ -772,10 +961,10 @@ namespace :automation do
     FileUtils.mkdir_p(STATE_DIR)
 
     # Install the sync script (shared between macOS and Linux)
-    script_source = File.join(SUPPORT_DIR, "kobo-sync-on-mount.sh")
-    script_dest = File.join(STATE_DIR, "kobo-sync-on-mount.sh")
+    script_source = File.join(SUPPORT_DIR, MOUNT_SCRIPT)
+    script_dest = File.join(STATE_DIR, MOUNT_SCRIPT)
     script_content = File.read(script_source)
-    script_content.gsub!("{{KOBO_SYNC_DIR}}", __dir__)
+    script_content.gsub!("{{APP_DIR}}", __dir__)
     script_content.gsub!("{{KOBO_DB}}", kobo_db_path)
     script_content.gsub!("{{LOG_FILE_PATH}}", "#{STATE_DIR}/sync.log")
     File.write(script_dest, script_content)
@@ -784,10 +973,12 @@ namespace :automation do
     if mac?
       FileUtils.mkdir_p(File.dirname(LAUNCHD_PLIST))
 
-      plist_source = File.join(SUPPORT_DIR, "com.kobo-sync.plist")
+      remove_legacy_launchd_agent
+
+      plist_source = File.join(SUPPORT_DIR, "#{LAUNCHD_LABEL}.plist")
       plist_content = File.read(plist_source)
       plist_content.gsub!("{{SCRIPT_PATH}}", script_dest)
-      plist_content.gsub!("{{HOME}}", ENV["HOME"])
+      plist_content.gsub!("{{LOG_PATH}}", "#{STATE_DIR}/launchd.log")
       File.write(LAUNCHD_PLIST, plist_content)
 
       system("launchctl unload #{LAUNCHD_PLIST} 2>/dev/null")
@@ -811,8 +1002,12 @@ namespace :automation do
         abort "Error: Could not derive systemd mount unit for #{watch_path} (is systemd-escape available?)"
       end
 
-      service_dest = File.join(SYSTEMD_USER_DIR, "kobo-sync.service")
-      service_content = File.read(File.join(SUPPORT_DIR, "kobo-sync.service"))
+      # Start clean: drops a unit under the old name, and the symlink of a
+      # previous mount path
+      remove_systemd_units
+
+      service_dest = File.join(SYSTEMD_USER_DIR, SYSTEMD_SERVICE)
+      service_content = File.read(File.join(SUPPORT_DIR, SYSTEMD_SERVICE))
       service_content.gsub!("{{MOUNT_UNIT}}") { mount_unit }
       service_content.gsub!("{{SCRIPT_PATH}}", script_dest)
       service_content.gsub!("{{LOG_PATH}}", "#{STATE_DIR}/systemd.log")
@@ -822,7 +1017,7 @@ namespace :automation do
       # is plugged in, so `systemctl enable` would fail with "dependency on non-existent unit"
       wants_dir = File.join(SYSTEMD_USER_DIR, "#{mount_unit}.wants")
       FileUtils.mkdir_p(wants_dir)
-      FileUtils.ln_s(File.join("..", "kobo-sync.service"), File.join(wants_dir, "kobo-sync.service"), force: true)
+      FileUtils.ln_s(File.join("..", SYSTEMD_SERVICE), File.join(wants_dir, SYSTEMD_SERVICE), force: true)
 
       system("systemctl", "--user", "daemon-reload")
       if $?.success?
@@ -843,34 +1038,20 @@ namespace :automation do
   desc "Uninstall automation"
   task :uninstall do
     if mac?
+      removed = remove_legacy_launchd_agent
       if File.exist?(LAUNCHD_PLIST)
         system("launchctl unload #{LAUNCHD_PLIST} 2>/dev/null")
         File.delete(LAUNCHD_PLIST)
-        puts "✓ Automation uninstalled (launchd)"
-      else
-        puts "Automation was not installed"
-      end
-    elsif linux?
-      service_path = File.join(SYSTEMD_USER_DIR, "kobo-sync.service")
-      removed = false
-
-      if File.exist?(service_path)
-        system("systemctl", "--user", "disable", "--now", "kobo-sync.service", out: File::NULL, err: File::NULL)
-        File.delete(service_path)
         removed = true
       end
-
-      # Remove WantedBy symlinks created during install
-      Dir[File.join(SYSTEMD_USER_DIR, "*.mount.wants")].each do |wants_dir|
-        link = File.join(wants_dir, "kobo-sync.service")
-        if File.symlink?(link)
-          File.delete(link)
-          removed = true
-        end
-        Dir.rmdir(wants_dir) if Dir.exist?(wants_dir) && Dir.empty?(wants_dir)
+      puts removed ? "✓ Automation uninstalled (launchd)" : "Automation was not installed"
+    elsif linux?
+      [SYSTEMD_SERVICE, LEGACY_SYSTEMD_SERVICE].each do |service|
+        next unless File.exist?(File.join(SYSTEMD_USER_DIR, service))
+        system("systemctl", "--user", "stop", service, out: File::NULL, err: File::NULL)
       end
 
-      if removed
+      if remove_systemd_units
         system("systemctl", "--user", "daemon-reload")
         puts "✓ Automation uninstalled (systemd)"
       else
@@ -878,10 +1059,8 @@ namespace :automation do
       end
     end
 
-    script_path = File.join(STATE_DIR, "kobo-sync-on-mount.sh")
+    script_path = File.join(STATE_DIR, MOUNT_SCRIPT)
     File.delete(script_path) if File.exist?(script_path)
-    old_script = File.join(STATE_DIR, "sync-on-mount.sh")
-    File.delete(old_script) if File.exist?(old_script)
   end
 
   desc "Check automation status"
@@ -901,9 +1080,9 @@ namespace :automation do
         puts "  Run: rake automation:install"
       end
     elsif linux?
-      service_path = File.join(SYSTEMD_USER_DIR, "kobo-sync.service")
+      service_path = File.join(SYSTEMD_USER_DIR, SYSTEMD_SERVICE)
       if File.exist?(service_path)
-        status = `systemctl --user is-enabled kobo-sync.service 2>/dev/null`.strip
+        status = `systemctl --user is-enabled #{SYSTEMD_SERVICE} 2>/dev/null`.strip
         if status == "enabled"
           puts "✓ Automation: installed and enabled (systemd)"
         else

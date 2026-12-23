@@ -1,6 +1,7 @@
 GEM
   remote: https://rubygems.org/
   specs:
+    nero (0.7.0)
     rake (13.3.1)
     sqlite3 (2.9.0-aarch64-linux-gnu)
     sqlite3 (2.9.0-aarch64-linux-musl)
@@ -26,10 +27,12 @@ PLATFORMS
   x86_64-linux-musl
 
 DEPENDENCIES
+  nero (~> 0.7.0)
   rake
   sqlite3
 
 CHECKSUMS
+  nero (0.7.0) sha256=28da5478d6930e25d609ab63844f898410fadcc8903adcdf2be65623401b6643
   rake (13.3.1) sha256=8c9e89d09f66a26a01264e7e3480ec0607f0c497a861ef16063604b1b08eb19c
   sqlite3 (2.9.0-aarch64-linux-gnu) sha256=cfe1e0216f46d7483839719bf827129151e6c680317b99d7b8fc1597a3e13473
   sqlite3 (2.9.0-aarch64-linux-musl) sha256=56a35cb2d70779afc2ac191baf2c2148242285ecfed72f9b021218c5c4917913
