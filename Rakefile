@@ -250,9 +250,15 @@ def detect_kobo_volume
   candidates.find { |path| kobo_volume?(path) }
 end
 
-# Explicitly chosen mount path (config.yml or KOBO_VOLUME), nil when none was set.
+# Explicitly chosen mount paths: KOBO_VOLUME is an override for one run, so it
+# comes before the path saved in config.yml.
+def configured_kobo_volumes
+  [ENV["KOBO_VOLUME"], cfg("kobo", "volume")].map(&:to_s).reject(&:empty?)
+end
+
+# nil when no path was chosen.
 def configured_kobo_volume
-  [cfg("kobo", "volume"), ENV["KOBO_VOLUME"]].map(&:to_s).find { |v| !v.empty? }
+  configured_kobo_volumes.first
 end
 
 def preferred_kobo_volume
@@ -260,12 +266,9 @@ def preferred_kobo_volume
 end
 
 def resolve_kobo_volume
-  vol = preferred_kobo_volume
-  return vol if vol && File.exist?("#{vol}/.kobo/KoboReader.sqlite")
-  default_kobo_volume_candidates.each do |path|
-    return path if File.exist?("#{path}/.kobo/KoboReader.sqlite")
+  (configured_kobo_volumes + default_kobo_volume_candidates).find do |path|
+    File.exist?("#{path}/.kobo/KoboReader.sqlite")
   end
-  nil
 end
 
 def kobo_volume
